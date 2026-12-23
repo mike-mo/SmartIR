@@ -2,3 +2,28 @@ check_updates:
   description: Check for SmartIR updates.
 update_component:
   description: Update SmartIR component.
+set_climate_state:
+  description: >-
+    Request a mode and its settings atomically for profileVersion 1 climates.
+    Temperature uses Home Assistant's configured display unit. Use this to
+    initialize a target or switch from a mode whose target/fan selectors are hidden.
+    Completion reports requested settings, not physical acknowledgement.
+  target:
+    entity:
+      integration: smartir
+      domain: climate
+  fields:
+    hvac_mode:
+      required: true
+      selector:
+        text:
+    temperature:
+      selector:
+        number:
+          min: -100
+          max: 200
+          step: 0.1
+          mode: box
+    fan_mode:
+      selector:
+        text:

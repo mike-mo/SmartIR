@@ -2,7 +2,9 @@ import asyncio
 import aiofiles
 import json
 import logging
+import math
 import os.path
+from copy import deepcopy
 
 import voluptuous as vol
 
@@ -11,13 +13,17 @@ from homeassistant.components.climate.const import (
     ClimateEntityFeature, HVACMode, HVAC_MODES, ATTR_HVAC_MODE)
 from homeassistant.const import (
     CONF_NAME, STATE_ON, STATE_OFF, STATE_UNKNOWN, STATE_UNAVAILABLE, ATTR_TEMPERATURE,
+    ATTR_UNIT_OF_MEASUREMENT, UnitOfTemperature,
     PRECISION_TENTHS, PRECISION_HALVES, PRECISION_WHOLE)
 from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.event import async_track_state_change, async_track_state_change_event
+from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.temperature import display_temp
+from homeassistant.util.unit_conversion import TemperatureConverter
 from . import COMPONENT_ABS_DIR, Helper
+from .climate_profile import ClimateProfile
 from .controller import get_controller
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,6 +39,7 @@ CONF_TEMPERATURE_SENSOR = 'temperature_sensor'
 CONF_HUMIDITY_SENSOR = 'humidity_sensor'
 CONF_POWER_SENSOR = 'power_sensor'
 CONF_POWER_SENSOR_RESTORE_STATE = 'power_sensor_restore_state'
+ATTR_REQUESTED_SETTINGS = 'smartir_requested_settings'
 
 SUPPORT_FLAGS = (
     ClimateEntityFeature.TURN_OFF |
@@ -96,6 +103,16 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
     async_add_entities([SmartIRClimate(
         hass, config, device_data
     )])
+    if 'profileVersion' in device_data:
+        from homeassistant.helpers.service import async_register_platform_entity_service
+
+        async_register_platform_entity_service(
+            hass, 'smartir', 'set_climate_state', entity_domain='climate',
+            schema={
+                vol.Required(ATTR_HVAC_MODE): vol.In(HVAC_MODES),
+                vol.Optional(ATTR_TEMPERATURE): vol.Coerce(float),
+                vol.Optional('fan_mode'): cv.string,
+            }, func='async_set_requested_state')
 
 class SmartIRClimate(ClimateEntity, RestoreEntity):
     def __init__(self, hass, config, device_data):
@@ -122,13 +139,14 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         valid_hvac_modes = [x for x in device_data['operationModes'] if x in HVAC_MODES]
 
         self._operation_modes = [HVACMode.OFF] + valid_hvac_modes
-        self._fan_modes = device_data['fanModes']
+        self._profile = ClimateProfile(device_data) if 'profileVersion' in device_data else None
+        self._fan_modes = self._profile.fans if self._profile else device_data['fanModes']
         self._swing_modes = device_data.get('swingModes')
-        self._commands = device_data['commands']
+        self._commands = self._profile.commands if self._profile else device_data['commands']
 
         self._target_temperature = self._min_temperature
         self._hvac_mode = HVACMode.OFF
-        self._current_fan_mode = self._fan_modes[0]
+        self._current_fan_mode = self._fan_modes[0] if self._fan_modes else None
         self._current_swing_mode = None
         self._last_on_operation = None
 
@@ -136,6 +154,14 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._current_humidity = None
 
         self._unit = hass.config.units.temperature_unit
+        self._mode_settings = {}
+        if self._profile:
+            self._unit = (UnitOfTemperature.FAHRENHEIT if self._profile.unit == 'F'
+                          else UnitOfTemperature.CELSIUS)
+            self._hvac_mode = None
+            self._target_temperature = None
+            self._current_fan_mode = None
+            self._attr_assumed_state = True
         
         #Supported features
         self._support_flags = SUPPORT_FLAGS
@@ -164,7 +190,10 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     
         last_state = await self.async_get_last_state()
         
-        if last_state is not None:
+        if self._profile:
+            if last_state is not None:
+                self._restore_profile_state(last_state)
+        elif last_state is not None:
             self._hvac_mode = last_state.state
             self._current_fan_mode = last_state.attributes['fan_mode']
             self._current_swing_mode = last_state.attributes.get('swing_mode')
@@ -206,6 +235,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def state(self):
         """Return the current state."""
+        if self._profile and self.hvac_mode is None:
+            return None
         if self.hvac_mode != HVACMode.OFF:
             return self.hvac_mode
         return HVACMode.OFF
@@ -218,12 +249,34 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def min_temp(self):
         """Return the polling state."""
+        if self._profile:
+            return min(self._min_temperature, self._display_native_bound(self._min_temperature))
         return self._min_temperature
         
     @property
     def max_temp(self):
         """Return the polling state."""
+        if self._profile:
+            return max(self._max_temperature, self._display_native_bound(self._max_temperature))
         return self._max_temperature
+
+    def _display_native_bound(self, bound):
+        """Round-trip only HA's displayed endpoints, not arbitrary out-of-range inputs."""
+        if self._unit == self.hass.config.units.temperature_unit:
+            return bound
+        displayed = display_temp(self.hass, bound, self._unit, self.precision)
+        return TemperatureConverter.convert(
+            displayed, self.hass.config.units.temperature_unit, self._unit)
+
+    def _normalize_profile_temperature(self, temperature):
+        if self._unit == self.hass.config.units.temperature_unit:
+            return temperature
+        if type(temperature) in (int, float) and math.isfinite(temperature):
+            for bound in (self._min_temperature, self._max_temperature):
+                if math.isclose(temperature, self._display_native_bound(bound),
+                                rel_tol=0, abs_tol=1e-8):
+                    return bound
+        return temperature
 
     @property
     def target_temperature(self):
@@ -233,6 +286,12 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def target_temperature_step(self):
         """Return the supported step of target temperature."""
+        if self._profile:
+            if not self.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE:
+                return None
+            # HA converts temperatures but publishes target_temp_step unchanged.
+            return (1 if self._unit == self.hass.config.units.temperature_unit
+                    else 0.5 if self._unit == UnitOfTemperature.FAHRENHEIT else 1.8)
         return self._precision
 
     @property
@@ -253,6 +312,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def fan_modes(self):
         """Return the list of available fan modes."""
+        if self._profile:
+            capability = self._profile.capabilities.get(self._settings_mode, {})
+            return capability.get('fanModes', [])
         return self._fan_modes
 
     @property
@@ -283,12 +345,20 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def supported_features(self):
         """Return the list of supported features."""
+        if self._profile:
+            flags = ClimateEntityFeature.TURN_OFF | ClimateEntityFeature.TURN_ON
+            capability = self._profile.capabilities.get(self._settings_mode, {})
+            if capability.get('targetTemperature'):
+                flags |= ClimateEntityFeature.TARGET_TEMPERATURE
+            if capability.get('fanModes'):
+                flags |= ClimateEntityFeature.FAN_MODE
+            return flags
         return self._support_flags
 
     @property
     def extra_state_attributes(self):
         """Platform specific attributes."""
-        return {
+        attributes = {
             'last_on_operation': self._last_on_operation,
             'device_code': self._device_code,
             'manufacturer': self._manufacturer,
@@ -296,9 +366,68 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             'supported_controller': self._supported_controller,
             'commands_encoding': self._commands_encoding
         }
+        if self._profile:
+            attributes[ATTR_REQUESTED_SETTINGS] = {
+                'version': 1,
+                'profile': self._profile.fingerprint,
+                'temperature_unit': self._profile.unit,
+                'hvac_mode': self._hvac_mode,
+                'last_on_operation': self._last_on_operation,
+                'mode_settings': deepcopy(self._mode_settings),
+            }
+        return attributes
+
+    @property
+    def _settings_mode(self):
+        return (self._last_on_operation if self._hvac_mode == HVACMode.OFF
+                else self._hvac_mode)
+
+    def _load_visible_settings(self):
+        settings = self._mode_settings.get(self._settings_mode, {})
+        self._target_temperature = settings.get('temperature')
+        self._current_fan_mode = settings.get('fan_mode')
+
+    def _restore_profile_state(self, last_state):
+        """Restore only versioned native settings, never unit-ambiguous legacy state."""
+        data = last_state.attributes.get(ATTR_REQUESTED_SETTINGS)
+        try:
+            if (not isinstance(data, dict)
+                    or set(data) != {'version', 'profile', 'temperature_unit',
+                                     'hvac_mode', 'last_on_operation', 'mode_settings'}
+                    or type(data['version']) is not int or data['version'] != 1
+                    or data['profile'] != self._profile.fingerprint
+                    or data['temperature_unit'] != self._profile.unit):
+                raise ServiceValidationError("Missing or incompatible native settings metadata")
+            mode = data['hvac_mode']
+            last_mode = data['last_on_operation']
+            if (mode is not None and mode not in self._operation_modes
+                    or last_mode is not None and last_mode not in self._profile.modes):
+                raise ServiceValidationError("Invalid restored operation mode")
+            memories = data['mode_settings']
+            if not isinstance(memories, dict):
+                raise ServiceValidationError("Invalid restored mode settings")
+            memories = {key: self._profile.validate_settings(key, value)
+                        for key, value in memories.items()}
+            if (last_mode is not None and last_mode not in memories
+                    or mode not in (None, HVACMode.OFF) and mode != last_mode
+                    or last_mode is None and memories):
+                raise ServiceValidationError("Inconsistent restored mode settings")
+        except ServiceValidationError as err:
+            _LOGGER.error("Cannot restore native climate settings for %s: %s", self._name, err)
+            return
+        self._mode_settings = memories
+        self._hvac_mode = mode
+        self._last_on_operation = last_mode
+        self._load_visible_settings()
 
     async def async_set_temperature(self, **kwargs):
         """Set new target temperatures."""
+        if self._profile:
+            unsupported = set(kwargs) - {ATTR_TEMPERATURE, ATTR_HVAC_MODE, 'entity_id'}
+            if unsupported or kwargs.get(ATTR_TEMPERATURE) is None:
+                raise ServiceValidationError("A supported target temperature is required")
+            if ATTR_HVAC_MODE in kwargs and kwargs[ATTR_HVAC_MODE] is None:
+                raise ServiceValidationError("An explicit HVAC mode is required")
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is None:
             return
@@ -307,15 +436,35 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_hvac_mode(self, hvac_mode):
         """Set operation mode."""
+        if self._profile and hvac_mode is None:
+            raise ServiceValidationError("An explicit HVAC mode is required")
         await self._async_apply_settings(hvac_mode=hvac_mode)
 
     async def async_set_fan_mode(self, fan_mode):
         """Set fan mode."""
+        if self._profile and fan_mode is None:
+            raise ServiceValidationError("An explicit fan mode is required")
         await self._async_apply_settings(fan_mode=fan_mode)
 
     async def async_set_swing_mode(self, swing_mode):
         """Set swing mode."""
+        if self._profile:
+            raise ServiceValidationError("This profile has no swing control")
         await self._async_apply_settings(swing_mode=swing_mode)
+
+    async def async_set_requested_state(self, hvac_mode, temperature=None, fan_mode=None):
+        """Accept an atomic request in HA display units, including first-mode settings."""
+        if not self._profile:
+            raise ServiceValidationError("set_climate_state requires profileVersion 1")
+        if not isinstance(hvac_mode, str) or hvac_mode not in self._operation_modes:
+            raise ServiceValidationError("An explicit supported HVAC mode is required")
+        if temperature is not None:
+            if type(temperature) not in (int, float) or not math.isfinite(temperature):
+                raise ServiceValidationError("Temperature must be a finite number")
+            temperature = TemperatureConverter.convert(
+                temperature, self.hass.config.units.temperature_unit, self._unit)
+        await self._async_apply_settings(
+            hvac_mode=hvac_mode, temperature=temperature, fan_mode=fan_mode)
 
     async def async_turn_off(self):
         """Turn off."""
@@ -329,6 +478,11 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                                    fan_mode=None, swing_mode=None, turn_on=False):
         """Send one requested state before committing its assumed settings."""
         async with self._temp_lock:
+            if self._profile:
+                await self._async_apply_profile_settings(
+                    hvac_mode=hvac_mode, temperature=temperature,
+                    fan_mode=fan_mode, swing_mode=swing_mode, turn_on=turn_on)
+                return
             if turn_on:
                 hvac_mode = self._last_on_operation
                 if hvac_mode is None:
@@ -369,6 +523,51 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._last_on_operation = hvac_mode
             self.async_write_ha_state()
 
+    async def _async_apply_profile_settings(self, *, hvac_mode, temperature,
+                                           fan_mode, swing_mode, turn_on):
+        """Validate a proposed mode-specific state while holding the transaction lock."""
+        if turn_on:
+            if self._last_on_operation is None:
+                raise ServiceValidationError("Select an explicit HVAC mode before first On")
+            hvac_mode = self._last_on_operation
+        if hvac_mode is not None and hvac_mode not in self._operation_modes:
+            raise ServiceValidationError(f"Unsupported HVAC mode: {hvac_mode}")
+        if swing_mode is not None:
+            raise ServiceValidationError("This profile has no swing control")
+        mode = self._hvac_mode if hvac_mode is None else hvac_mode
+        if hvac_mode == HVACMode.OFF and (temperature is not None or fan_mode is not None):
+            raise ServiceValidationError("Off cannot be combined with target or fan settings")
+        settings_mode = self._last_on_operation if mode == HVACMode.OFF else mode
+        proposed = {}
+        if hvac_mode != HVACMode.OFF:
+            proposed = self._profile.proposed_settings(
+                settings_mode, self._mode_settings,
+                self._normalize_profile_temperature(temperature), fan_mode)
+        if turn_on and mode == self._hvac_mode and not self._on_by_remote:
+            return
+        # Even Off preselection must resolve and prepare a real command.
+        selected_mode = HVACMode.OFF if hvac_mode == HVACMode.OFF else settings_mode
+        command = self._profile.command(selected_mode, proposed)
+        prepared = self._prepare_commands(selected_mode, command)
+        transmit = hvac_mode is not None or mode != HVACMode.OFF
+        if transmit:
+            self._preflight_profile_controller()
+            await self._send_prepared_commands(prepared)
+            self._on_by_remote = False
+        if hvac_mode != HVACMode.OFF:
+            self._mode_settings[settings_mode] = proposed
+            self._last_on_operation = settings_mode
+        self._hvac_mode = mode
+        self._load_visible_settings()
+        self.async_write_ha_state()
+
+    def _preflight_profile_controller(self):
+        if self._supported_controller != 'Broadlink':
+            return
+        remote = self.hass.states.get(self._controller_data)
+        if remote is None or remote.state != STATE_ON:
+            raise HomeAssistantError("Broadlink remote must exist, be available and On")
+
     async def send_command(self, operation_mode, fan_mode, swing_mode, temperature):
         """Send a selected state. The caller holds the transaction lock."""
         try:
@@ -380,15 +579,18 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                     command = self._commands[operation_mode][fan_mode][swing_mode][target_temperature]
                 else:
                     command = self._commands[operation_mode][fan_mode][target_temperature]
-            on_command = self._commands.get('on') if operation_mode != HVACMode.OFF else None
         except (KeyError, TypeError, ValueError) as err:
             raise ServiceValidationError(
                 f"No command for HVAC mode {operation_mode}, fan {fan_mode}, "
                 f"swing {swing_mode}, temperature {temperature}") from err
 
+        prepared = self._prepare_commands(operation_mode, command)
+        await self._send_prepared_commands(prepared)
+
+    def _prepare_commands(self, operation_mode, command):
         commands = []
         if operation_mode != HVACMode.OFF and 'on' in self._commands:
-            commands.append(on_command)
+            commands.append(self._commands['on'])
         commands.append(command)
         for selected_command in commands:
             codes = selected_command if isinstance(selected_command, list) else [selected_command]
@@ -396,7 +598,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 raise ServiceValidationError("IR commands must be nonempty strings or lists of strings")
 
         # Prepare the entire sequence before a preamble can operate the device.
-        prepared = [self._controller.prepare(selected) for selected in commands]
+        return [self._controller.prepare(selected) for selected in commands]
+
+    async def _send_prepared_commands(self, prepared):
         try:
             for index, payload in enumerate(prepared):
                 if index:
@@ -448,14 +652,18 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 if self._power_sensor_restore_state == True and self._last_on_operation is not None:
                     self._hvac_mode = self._last_on_operation
                 else:
-                    self._hvac_mode = STATE_ON
+                    self._hvac_mode = None if self._profile else STATE_ON
 
+                if self._profile:
+                    self._load_visible_settings()
                 self.async_write_ha_state()
 
             if new_state.state == STATE_OFF:
                 self._on_by_remote = False
                 if self._hvac_mode != HVACMode.OFF:
                     self._hvac_mode = HVACMode.OFF
+                if self._profile:
+                    self._load_visible_settings()
                 self.async_write_ha_state()
 
     @callback
@@ -463,7 +671,15 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         """Update thermostat with latest state from temperature sensor."""
         try:
             if state.state != STATE_UNKNOWN and state.state != STATE_UNAVAILABLE:
-                self._current_temperature = float(state.state)
+                temperature = float(state.state)
+                if self._profile:
+                    unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+                    if unit not in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
+                        raise ValueError("Temperature sensor requires an explicit C/F unit")
+                    if not math.isfinite(temperature):
+                        raise ValueError("Temperature sensor must be finite")
+                    temperature = TemperatureConverter.convert(temperature, unit, self._unit)
+                self._current_temperature = temperature
         except ValueError as ex:
             _LOGGER.error("Unable to update from temperature sensor: %s", ex)
 

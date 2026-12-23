@@ -71,11 +71,189 @@ An explicit Off request still sends the Off command. Combined mode and temperatu
 requests use one transaction. Startup restoration sends no command. Repeated
 On requests retain their existing behavior and may transmit again.
 
-This behavior does not add temperature-unit conversion or mode-specific profile
-capabilities. Profile temperatures still use Home Assistant's configured units;
+For legacy profiles, this behavior does not add temperature-unit conversion or
+mode-specific capabilities. Profile temperatures still use Home Assistant's configured units;
 check that the code file's numeric range matches those units. The profile's global
 temperature, fan and swing options do not describe restrictions for individual
 modes.
+
+## Opt-in native-unit, mode-aware candidate profiles
+
+**This is an offline candidate contract, not a published or deployment-qualified
+distribution.** Existing files without `profileVersion` keep the legacy behavior
+above, including repeated On sends and HA-configured units. Merely adding
+`temperatureUnit` does not opt an existing profile into new behavior.
+
+Version 1 requires `profileVersion: 1`, `temperatureUnit: "F"` or `"C"`, integer
+`minTemperature`/`maxTemperature`, and integer `precision: 1`. It supports a
+complete whole-degree command range, optional per-mode fan control, and fixed
+mode entries. Swing is not supported by this version. Existing manufacturer,
+model, controller, encoding and operation-mode metadata remain required.
+The generic engine contains no appliance-specific packet synthesis.
+
+`modeCapabilities` must describe exactly the non-Off `operationModes`. For
+example, this synthetic capability definition has no default target:
+
+```json
+{
+  "cool": {
+    "targetTemperature": true,
+    "fanModes": ["auto", "high", "medium", "low"],
+    "initialSettings": {"fan_mode": "auto"}
+  },
+  "fan_only": {
+    "targetTemperature": false,
+    "fanModes": ["high", "medium", "low"],
+    "initialSettings": {"fan_mode": "low"}
+  },
+  "auto": {
+    "targetTemperature": false,
+    "fanModes": [],
+    "initialSettings": {}
+  },
+  "dry": {
+    "targetTemperature": false,
+    "fanModes": [],
+    "initialSettings": {}
+  }
+}
+```
+
+`initialSettings` contains only declared selectors. It may omit a setting that
+must be supplied explicitly on the first request. These are request seeds, not
+accepted settings: startup publishes no target, fan, or assumed power/mode from
+them. Seeds are never reapplied over remembered settings. If a global `fanModes`
+list is retained, it must match the ordered union of the per-mode lists.
+
+Command shapes follow the actual selectors, without dummy targets or repeated
+fixed packets pretending to support ignored settings:
+
+* Both selectors: `commands[mode][fan][native_integer_temperature_string]`.
+* Fan only: `commands[mode][fan]`.
+* Target only: `commands[mode][native_integer_temperature_string]`.
+* Neither selector: `commands[mode]`.
+
+Each leaf is a nonempty string or list of nonempty strings in the selected
+controller's encoding. Every supported leaf must exist and extra leaves are
+rejected. `commands.off` is required; `commands.on` remains an optional preamble.
+Selected commands are controller-prepared before any send, including settings
+preselected while Off. Base64 strings are retained unchanged. Structural
+validation does not establish packet semantics or appliance acceptance.
+
+### First use, mode changes and remembered settings
+
+An uninitialized entity reports Unknown, not an inferred Off or default mode.
+Plain On raises a validation error until a mode has been requested successfully.
+A mode request uses its remembered settings, or its initial request seeds if
+none exist. Missing required settings raise an error without a preamble, send,
+state mutation or state write. A first target is never guessed.
+
+The opt-in `smartir.set_climate_state` entity action accepts required `hvac_mode`
+and optional `temperature`/`fan_mode`. Temperature is in **HA's configured display
+units**. It validates all supplied settings and submits one serialized state
+request. It rejects legacy entities without changing them. Use it for explicit
+first-use initialization when a mode needs settings, for example:
+
+```yaml
+action: smartir.set_climate_state
+target:
+  entity_id: climate.example
+data:
+  hvac_mode: cool
+  temperature: 72  # Only an example for an HA installation configured in Fahrenheit.
+  fan_mode: auto
+```
+
+After initialization, ordinary `climate.set_hvac_mode` to Cool restores its
+remembered target/fan even after Auto, Dry or Fan Only. Normal temperature and fan
+services work in modes that support them. Fan Only speed has its own memory.
+Off does not discard any mode's settings. Settings-only requests while Off
+preselect the last mode without sending; an explicit Off combined with settings
+is rejected. No target/fan can be preselected for a fixed-entry mode.
+
+Plain On resumes the last requested mode and that mode's saved settings. Repeated
+On while already in that requested mode sends nothing. An explicit mode request
+still reasserts the mode, if that is needed after an unobserved remote change.
+There is no automatic retry or startup/restore transmission.
+
+All reported settings are **assumed requests, not appliance feedback**. Persistence
+uses the `smartir_requested_settings` attribute: version, profile fingerprint,
+native unit, mode, last active mode, and complete per-mode memories. HA's restore
+store persists that attribute. Restoration checks every setting before adopting
+any, never converts a display-rounded saved target, and works independently of
+the current HA unit selection. Missing/invalid metadata or a changed profile
+fingerprint is logged and leaves the entity uninitialized. Legacy restore values
+are deliberately not guessed into this contract. HA's normal restore-store
+save schedule is used; this is not a guarantee of an immediate disk flush after
+each request or survival of an abrupt power loss.
+
+### Units and transport boundary
+
+The profile unit is canonical for lookup and entity target values. HA's native
+climate service converts from display units; the atomic SmartIR action uses the
+same converter. Requests round to the nearest native integer degree, with exact
+half degrees rounding upward. Out-of-range/nonfinite requests are rejected, not
+clamped. HA rounds displayed endpoints, so only their exact converted equivalents
+are also accepted and mapped back to the original bounds. For example, a native
+61..89 F profile displays 16.1..31.7 C; those two values select 61 and 89 F, not
+out-of-range leaves. Reported targets reflect the selected native command after
+HA display conversion. A cross-unit F profile uses a 0.5 C UI step, with native
+degree quantization, not a claim that the IR profile supports half-degree C steps.
+Temperature sensors need explicit C/F unit metadata for opted-in profiles.
+
+For Broadlink, candidate requests also require the referenced HA remote state
+to exist and be On before transmitting. This prevents known Off/unavailable
+no-ops, but cannot eliminate races or detect errors the native handler swallows.
+HA 2026.9.3 still catches `BroadlinkException` and `OSError` in that handler.
+Normal completion remains assumed success, not transport or physical acknowledgement.
+
+### Native UI and Google limitations
+
+Target/fan features and fan lists follow the active mode, or the last mode while
+Off. Fixed-entry Auto/Dry advertise neither selector; Fan Only has no target.
+Cached UI/service requests are still validated by the engine after acquiring
+the command lock.
+
+HA 2026.9.3 checks the **current** target feature before dispatching a combined
+`climate.set_temperature` with `hvac_mode`. From Auto/Dry/Fan Only that combined
+action is rejected. Switch modes normally first (using remembered settings),
+then change the target, or use the opt-in atomic action. The latter is an
+initialization/advanced-control path, **not a replacement for Google controls**.
+
+The native Google `TemperatureSettingTrait` recognizes the climate regardless
+of its current feature flags. However, `FanSpeedTrait` discovery requires the
+current FAN_MODE flag, and its SYNC speed list uses the current `fan_modes`.
+A SYNC in Auto/Dry omits FanSpeed; Cool and Fan Only advertise different speed
+sets. Google trait caching/discovery, ordinary Google commands, error reporting
+and the final user-facing control design remain unresolved acceptance gates.
+This candidate does not claim native/Google parity or authorize exposure changes.
+
+Fixed-entry Dry is an initial staging limitation, not evidence that an appliance
+has no selectable Dry speeds. Additional captured speed commands, any ambient
+policy, and effective-speed qualification remain separate work. Likewise,
+helper/dashboard routing, persistent HA-managed shutdown timers, Google routing,
+distribution identity, installation and physical acceptance are later gates.
+Do not overwrite learned codes or replace working controls with this candidate.
+Disable update checks in an offline candidate configuration; do not invoke the
+updater, which still refers to upstream rather than this unpublished build.
+
+### Candidate qualification and attribution
+
+`tests/test_climate_profile.py` exercises actual candidate modules with synthetic
+packets and explicit HA boundary substitutes. `tests/native_ha/test_profile_integration.py`
+defines full SmartIR integration startup, native remote service dispatch, disk
+restore, reload, units, concurrency and Google trait checks on pinned HA 2026.9.3.
+Those native tests are **not executed on the Windows development host**; see
+`tests/native_ha/README.md`. Passing isolated checks is not full HA acceptance.
+
+The startup replacement of removed `distutils` with `packaging` is adopted from
+[notf0und's contribution, #1504](https://github.com/smartHomeHub/SmartIR/pull/1504)
+(Fabián Gonzalo Artur de la Villarmois, commit
+`e8bf0847a4ac16443378fcc2ba788cace4c0d979`). The unit proposal
+[#1521 by trisk](https://github.com/smartHomeHub/SmartIR/pull/1521) was reviewed;
+it was not bulk-merged. This contract opts in explicitly and persists native-unit
+metadata rather than interpreting old display values in the current HA unit.
+The upstream MIT license and copyright notice are retained unchanged.
 
 ## Example (using broadlink controller):
 Add a Broadlink RM device named "Bedroom" via config flow (read the [docs](https://www.home-assistant.io/integrations/broadlink/)).
